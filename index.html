@@ -9264,7 +9264,7 @@ function createHUD(canvas,view,game,opts){
    :Math.abs(p.z)>21?(p.z>0?'南侧装卸区':'北侧装卸区'):Math.abs(p.x)<6.1?'中央通道':p.x<0?'A 区 · 筒仓':'B 区 · 货栈';
  shadow();txt(raid?area.replace(/^[AB] 区 · /,''):area,X,237,14);
  if(raid)txt('[ Tab ]  地图和背包',X,260,14,mint);
- else if(S.mode==='duel')txt((S.duel.relay?'加密中转':'好友直连')+(S.duel.latency?'   '+S.duel.latency+' ms':''),X,259,14,S.duel.latency>180?gold:mint);
+ else if(S.mode==='duel')txt((S.duel.relay?'加密中继':'好友直连')+(S.duel.latency?'   '+S.duel.latency+' ms':''),X,259,14,S.duel.latency>180?gold:mint);
  else txt('$ '+S.cash,X,260,18,'#aff1c9');shadow(false)
  if(S.phase==='live'){
   const light=S.night?'#a0f1a8':muted;
