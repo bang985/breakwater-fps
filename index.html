@@ -8228,6 +8228,7 @@ function createOperator(THREE, team) {
   function ramp(a,b,v){return smooth(clamp((v-a)/(b-a)))}
   function pulse(v,a,b,c,e){return ramp(a,b,v)*(1-ramp(c,e,v))}
   const originTime=Math.random()*2*PI,handed=Math.random()<.5?1:-1;
+  let stepping=false,starting=0,legRate=0,support=.5,lateral=0,dirSide=0,dirFront=1;
   let phase=originTime/(2*PI),busy=0,run=0,ready=1,travel=0,speed=0,sideTravel=0,forwardTravel=1;
   let tracking=false,landing=0,wasAir=0,turn=0,oldYaw=0,rebound=0,shoulder=0,previousKick=0;
   let quiet=0,brake=0,drive=0,still=0,pivot=null,pivotTime=0,pivotLength=.16,previousTime=0;
@@ -8248,46 +8249,91 @@ function createOperator(THREE, team) {
     run+=((s.sprint||0)-run)*ease;
     const yaw=root.rotation.y,co=Math.cos(yaw),si=Math.sin(yaw);
     const dx=root.position.x-track.x,dz=root.position.z-track.z,distance=Math.hypot(dx,dz);
-    const reset=!tracking||distance>.88||dt===0||t<previousTime||t-previousTime>.36;
+    const reset=!tracking||s.returning||distance>.88||dt===0||t<previousTime||t-previousTime>.36;
     previousTime=t;
     const dyaw=yaw-oldYaw;
     turn+=((reset?0:Math.max(-1,Math.min(1,signedAngle(dyaw)/(dt*4))))-turn)*ease;
     oldYaw=yaw;
     track.copy(root.position);
     tracking=dt>0;
-    // Advance by actual displacement so cadence remains stable during crouch, strafe and ADS.
-    const moved=reset?0:distance;
-    const rate=moved/Math.max(.001,dt);
-    if(moved>.0001){
-      sideTravel+=((dx*co-dz*si)/distance-sideTravel)*follow;
-      forwardTravel+=(-(dz*co+dx*si)/distance-forwardTravel)*follow;
-    }
+    // Measure actual travel, independently of the animation weights for
+    // weapons and of the local input flags (bots and remote players differ).
+    const moved=reset?0:distance,rate=Math.min(7.7,moved/Math.max(.001,dt));
     if(reset){
-      speed=turn=drive=brake=still=0;travel=clamp((s.move||0)*1.25);
-      pivot=null;
-      for(const leg of limbs)leg.contact=false;
+      speed=turn=drive=brake=still=starting=legRate=0;
+      travel=0;pivot=null;stepping=false;
+      sideTravel=dirSide=lateral=0;forwardTravel=dirFront=1;
+      for(const leg of limbs){leg.contact=false;leg.planted=false}
     }
-    const change=Math.min(7.7,rate)-speed;
+    const change=rate-speed;
     speed+=change*ease;
-    // The shoulders keep travelling briefly when the feet brake. Filter speed
-    // error, not frame-to-frame acceleration, so this works at high refresh.
     drive+=(clamp(change*.28)-drive)*ease;
     brake+=(clamp(-change*.32)-brake)*ease;
+    const ground=air<.14&&s.ground!==false&&!dead&&busy<.48;
+    const moving=rate>(stepping?.10:.19)&&ground;
+    still=moving?0:still+dt;
+    const launch=moving&&!stepping;
+    if(moving){
+      const weight=launch?1:1-Math.exp(-dt*27);
+      const sx=(dx*co-dz*si)/moved,fz=-(dz*co+dx*si)/moved;
+      dirSide+=(sx-dirSide)*weight;dirFront+=(fz-dirFront)*weight;
+      sideTravel+=(dirSide-sideTravel)*weight;
+      forwardTravel+=(dirFront-forwardTravel)*weight;
+      const sideAmount=Math.abs(sx);
+      lateral=launch?sideAmount:lateral+(sideAmount-lateral)*(1-Math.exp(-dt*14));
+      legRate=launch?rate:legRate+(rate-legRate)*(1-Math.exp(-dt*(rate>legRate?35:9)));
+      stepping=true;
+    }else if(!ground||still>.032){
+      stepping=false;legRate=0
+    }
     quiet+=((s.walking?1:(1-ramp(1.55,2.8,speed))*.66)-quiet)*ease;
-    travel+=(clamp(Math.max(speed/1.43,(s.move||0)*1.28))-travel)*follow;
+    travel+=((stepping?ramp(.03,.88,legRate):0)-travel)*follow;
     const pace=travel*(1-air)*(1-busy)*alive,dash=pace*run*(1-crouch)*(1-aim)*(1-.89*load)*(1-recoil)*(1-.89*quiet);
-    const strafe=Math.abs(sideTravel),fast=clamp((speed-1.7)/4.2),side=sideTravel*pace;
-    const soft=clamp(.84*quiet+.51*crouch+.34*aim);
-    const cycle=(1.14+1.064*fast-.109*crouch-.096*soft)*(1-.16*strafe);
-    const support=.589-.255*fast+.023*crouch+.043*soft;
-    phase=(phase+moved*(1-air)/cycle)%1;
-    const wave=Math.sin(2*PI*(phase+.25-support*.5))*pace,fore=Math.cos(2*PI*(phase+.25-support*.5))*pace;
-    const bounce=(.5-.5*Math.cos((phase-support*.5)*4*PI+.39))*pace;
+    const strafe=lateral,fast=ramp(1.68,5.95,speed),side=sideTravel*pace;
+    const turning=1-Math.min(1,Math.hypot(sideTravel,forwardTravel));
+    const soft=clamp(.67*quiet+.53*crouch+.21*aim);
+    const jogging=ramp(1.74,3.0,speed)*(1-.78*crouch)*(1-.36*quiet);
+    const backwards=ramp(.12,.94,-forwardTravel);
+    // Count alternating steps, not entire left/right cycles. Longer strides,
+    // a shorter support interval and a longer recovery drive a run.
+    const v=legRate;
+    const cadence=(v<.5?1.46*ramp(.02,.50,v):v<1.55?1.46+.62*(v-.5):
+      v<2.5?2.111+.64*(v-1.55):v<4?2.719+.239*(v-2.5):3.078+.22*(v-4));
+    const rhythm=1+.024*Math.sin((s.index||0)*2.417);
+    const steps=cadence*rhythm*(1+.074*crouch+.084*backwards+.166*strafe);
+    const cycle=2*v/Math.max(.01,steps);
+    const transverse=strafe*strafe;
+    const walkContact=.61-.046*ramp(.6,2,v)+.032*crouch;
+    const reach=(.665+.095*fast-.074*crouch-.052*backwards)*(1-.59*strafe)+(.094+.088*fast)*transverse*transverse;
+    const goalSupport=Math.min(walkContact-.195*jogging-.09*transverse,
+      reach/Math.max(.01,cycle));
+    if(launch)support=goalSupport;
+    else if(moving)support+=Math.max(-dt*2.05,Math.min(dt*.55,goalSupport-support));
+    const span=Math.min(cycle*support,reach);
+    // The trailing foot initiates a forward step. On a sidestep the leading
+    // boot opens the stance and the other one follows into the space it left.
+    if(launch){
+      const first=strafe>.55?Math.sign(sideTravel):forwardTravel>=0?1:-1;
+      phase=(.595+(first<0?.5:0))%1;
+      starting=0;
+      for(const leg of limbs){
+        leg.planted=false;leg.ex=leg.ez=leg.ey=0;
+        leg.startX=leg.soleX;leg.startZ=leg.soleZ;
+        leg.originX=track.x;leg.originZ=track.z;
+        leg.startLift=leg.clearance;leg.startToe=leg.toe;leg.startYaw=leg.soleYaw
+      }
+    }
+    if(moving){
+      const advance=dt*steps*.5;
+      phase=(phase+advance)%1;starting=Math.min(1,starting+advance)
+    }
+    const angleStep=2*PI*(phase-support*.5);
+    const wave=Math.cos(angleStep)*pace,fore=-Math.sin(angleStep)*pace;
+    const bounce=(.5-.5*Math.cos(2*angleStep+.19))*pace;
     const idle=(1-ready)*(1-aim)*(1-load)*alive*(1-busy),breath=Math.sin(t*2.11+originTime);
     // Turn in steps. The planted sole remembers a world transform until its
     // partner lands. On an abrupt halt finish the airborne foot first.
-    still=rate<.23?still+dt:0;
-    const parking=still>.034&&s.ground!==false&&air<.09&&!dead;
+    const parking=!stepping&&ground;
     const stanceWidth=.166+.046*crouch,stanceSplit=.141+.064*crouch;
     if(!parking)pivot=null;
     else if(!pivot){
@@ -8296,11 +8342,11 @@ function createOperator(THREE, team) {
         const k=leg.side,x=leg.soleX-track.x,z=leg.soleZ-track.z;
         const gap=Math.hypot(co*x-si*z-k*stanceWidth,si*x+co*z-k*stanceSplit);
         const twist=Math.abs(signedAngle(leg.soleYaw-yaw-(k<0?.117:-.295)));
-        const urgency=gap/.058+twist*.94+leg.clearance*72;
+        const urgency=Math.max(gap/.057,twist/.33)+(leg.clearance>.005?12:0);
         if(urgency>priority){
           priority=urgency;pivot=leg;
-          pivotLength=.125+.072*clamp(gap*2.4)-.051*Math.abs(turn);
-          leg.stepHeight=Math.min(.078,.022+.137*gap)*(1-.29*crouch);
+          pivotLength=leg.clearance>.013?.09+.075*clamp(gap*2):.12+.065*clamp(gap*2.4)-.038*Math.abs(turn);
+          leg.stepHeight=Math.min(.074,.018+.124*gap)*(1-.29*crouch)*(1-ramp(.001,.029,leg.clearance));
         }
       }
       if(pivot){
@@ -8321,26 +8367,30 @@ function createOperator(THREE, team) {
     previousKick=recoil;
     shoulder+=(rebound-shoulder)*follow;rebound*=Math.exp(-17*dt);
     const settle=shoulder*(1-.25*aim);
+    // Walking vaults over the stance leg. In a run the knee absorbs the
+    // landing instead, and the centre of mass rises between footfalls.
+    const gaitHeight=(.017*pace-.041*bounce)*(1-jogging)+
+      (-.053*pace+(.045+.010*fast)*bounce)*jogging;
     const y=.912-.345*crouch-.012*aim-.061*landing+.003*breath
-      -(.017+.022*fast+.011*quiet)*pace-(.034-.013*crouch-.006*fast)*bounce*(1-.42*soft)
-      -.035*brake-.009*Math.abs(transfer);
-    const sway=.026+.013*crouch-.009*fast;
-    hip.position.set((sway*wave-.011+shift+.081*lean+.023*side+.021*transfer+.026*bank)*alive,
+      +gaitHeight*(1-.59*crouch)-(.032+.027*fast)*pace*strafe-.02*brake-.009*Math.abs(transfer);
+    const sway=.031+.011*crouch-.017*jogging+.035*transverse;
+    hip.position.set((sway*wave-.011+shift+.081*lean+.006*side+.021*transfer+.026*bank)*alive,
       y+(.165-y)*d+.024*Math.sin(d*PI*2),(.086*crouch+.01+.012*aim-.027*forwardTravel*pace-.033*brace)*alive);
-    hip.rotation.set(1.58*d+.13*Math.sin(dead*PI),-.19*d*handed+(.069+.058*dash)*fore*forwardTravel
-      -.21*side-.222*turn*alive-.093*alive*(1-pace),.08*d*handed-.04*wave-.064*lean-.026*transfer);
+    hip.rotation.set(1.58*d+.13*Math.sin(dead*PI),-.19*d*handed+(.102+.051*jogging)*fore*forwardTravel
+      -(.22+.41*fast)*side-.174*turn*alive-.093*alive*(1-pace),.08*d*handed+.041*wave-.064*lean-.026*transfer);
     invHip.copy(hip.quaternion).invert();
     torso.position.set(.004,.066+.002*breath-.012*landing,.002);
     const twist=(-.283-.084*aim+.163*(pistol||blade?1:0))*alive*(1-busy)+.054*scan;
-    const roll=-.312*lean-.069*side+.038*wave-.036+shift-.067*bank+.025*turn*pace;
-    torso.rotation.set(-.164-.104*crouch-.154*dash+.195*pitch+.046*settle+.136*d+.008*breath
-      -.065*aim-.132*busy-.057*landing-.05*load-.086*brace-.036*drive,twist-(.113+.153*dash)*fore*forwardTravel
-      +.173*side+.163*turn*alive+.122*load,roll,'YXZ');
-    head.position.set(.004+.006*aim-.013*d,.618+.004*idle-.003*aim,-.065-.011*aim);
+    const roll=-.312*lean-.052*side-.058*wave-.036+shift-.067*bank+.025*turn*pace;
+    torso.rotation.set(-.164-.104*crouch-.105*dash+.042*pace*(1-jogging)-.029*jogging+.195*pitch+.046*settle+.136*d+.008*breath
+      -.065*aim-.132*busy-.057*landing-.05*load-.086*brace-.036*drive,twist-(.166+.088*jogging+.065*dash)*fore*forwardTravel
+      +(.194+.388*fast)*side+.163*turn*alive+.122*load,roll,'YXZ');
+    const headDamping=(.016*pace-.017*bounce)*jogging+.022*pace*strafe;
+    head.position.set(.004+.006*aim-.013*d,.618+.004*idle-.003*aim+headDamping,-.065-.011*aim);
     head.scale.set(.934,.963,.923);
     head.rotation.set(.142+.75*pitch-.51*busy-.12*d+.11*dash+.064*crouch-.01*breath+.048*aim-.097*lean
-      -.233*load-.03*settle+.065*brace,-twist+.48*d*handed+.061*fore*forwardTravel+.163*scan+.078*(1-pace)+.117*turn*alive
-      -.084*load,-.041+.027*idle-.047*settle-.032*wave-.089*aim+.206*lean,'YXZ');
+      -.233*load-.03*settle+.065*brace,-twist+.48*d*handed+(.059+.047*jogging)*fore*forwardTravel+.163*scan+.078*(1-pace)+.117*turn*alive
+      -.084*load,-.041+.027*idle-.047*settle+.012*wave-.089*aim+.206*lean,'YXZ');
     // Counterbalance from the pelvis. This keeps a peeking head near the game's
     // sight origin while preserving the forward drive of the shoulders.
     anchor.copy(head.position).applyQuaternion(torso.quaternion).add(torso.position)
@@ -8349,6 +8399,18 @@ function createOperator(THREE, team) {
     hip.position.x+=balance*Math.max(-.138,Math.min(.116,.36*lean+.018-anchor.x))*.8;
     hip.position.z+=balance*Math.max(-.053,Math.min(.118,-.061-anchor.z))*.79;
     hip.position.y+=balance*(.015*aim+.012*Math.abs(lean)+.012*lean);
+
+    // While settling from a wide step, compress the supporting knee
+    // before bringing the other boot in. Standing up early drags the sole.
+    if(parking&&pivot){
+      for(const leg of limbs)if(leg.contact){
+        const dx=leg.soleX-track.x,dz=leg.soleZ-track.z;
+        base.set(leg.side*.091,0,0).applyQuaternion(hip.quaternion);
+        const x=co*dx-si*dz-hip.position.x-base.x,z=si*dx+co*dz-hip.position.z-base.z;
+        const ceiling=.09+leg.clearance-base.y+Math.sqrt(Math.max(.49,.872*.872-x*x-z*z));
+        hip.position.y=Math.min(hip.position.y,ceiling)
+      }
+    }
 
     // The stock bears against the shoulder. The sights counter-rotate against the walking hips.
     const isLong=weapon==='awm'||weapon==='sniper'||weapon==='dmr';
@@ -8360,14 +8422,14 @@ function createOperator(THREE, team) {
     gun.scale.z=length;
     muzzle.position.z=pistol?-.423:-kit.tip;
     const bob=(1-.71*aim)*(1-.38*quiet),trail=wave*bob,carry=dash*(1-.63*idle);
-    gun.rotation.set(pitch+(.058+(pistol?.077:0))*recoil-.018*settle-.916*busy-.013*trail-.37*d
+    gun.rotation.set(pitch+(.058+(pistol?.077:0))*recoil-.018*settle-.916*busy-.012*trail+.026*jogging*bob*(bounce-.5*pace)-.37*d
       -carry*(.49-.081*wave)-.467*idle+.008*breath*bob+.378*load-.077*landing-.043*brace*bob,
-      .032-.025*aim-.033*fore*bob-.58*busy-1.17*d+dash*(.51-.14*fore)+.072*scan-.29*load-.063*turn*bob+.236*idle,
+      .032-.025*aim-(.032+.05*idle)*fore*bob-.58*busy-1.17*d+dash*(.51-.14*fore)+.072*scan-.29*load-.063*turn*bob+.236*idle,
       -.048+.031*aim+.034*trail-.77*busy-1.1*d-dash*(.39+.107*wave)-.185*idle-.249*lean+.723*load,'YXZ');
     gun.quaternion.premultiply(rest.identity().slerp(invHip,alive));
     anchor.set(.087,.457+.004*breath-.044*idle+.012*aim,-.079).applyQuaternion(torso.quaternion).add(torso.position);
     gun.position.copy(anchor).add(wrist.set(0,.032,-.034).applyQuaternion(gun.quaternion));
-    gun.position.x+=.01*trail+.013*dash*fore+.193*d-.04*load;
+    gun.position.x+=.014*trail+.017*dash*fore+.193*d-.04*load;
     gun.position.y+=-.15*busy-.219*d-.008*crouch+.021*pitch-.059*dash+.021*dash*wave-.094*load+.027*aim
       +.011*aim*bounce-.006*settle;
     gun.position.z+=.026*recoil+.014*settle-.023*crouch+.142*d-.02*dash+.024*load;
@@ -8399,42 +8461,73 @@ function createOperator(THREE, team) {
     for(const leg of limbs) {
       const k=leg.side,step=(phase+(k<0?.5:0))%1;
       const swing=clamp((step-support)/(1-support)),pass=smooth(swing);
-      const stride=cycle*(support*.5-step+pass);
-      const up=Math.sin(PI*swing)*pace;
-      let lift=up*(.064+.106*fast-.016*crouch+.035*fast*Math.cos(PI*swing))*(1-.52*soft);
+      const tStance=step/Math.max(.001,support),plant=tStance<=1;
+      // Touch down a little ahead of the pelvis, then roll off behind it.
+      // During recovery the heel folds up early, passes below the hip and
+      // swings forward before the sole returns to ground speed.
+      const liftOff=1-swing;
+      const gain=(1-.82*transverse)*(1-.41*crouch);
+      const power=4+4*fast+8*transverse;
+      const coast=cycle*(1-support)*swing*liftOff;
+      const stride=span*(.5-(plant?tStance:1-pass)-.072*forwardTravel)
+        +coast*(Math.pow(swing,power+2)-Math.pow(liftOff,power));
+      const up=Math.sin(PI*swing);
+      const walkingLift=.071+.019*ramp(1,2,speed);
+      const runLift=.105+.094*fast;
+      const recovery=walkingLift+(runLift-walkingLift)*jogging;
+      let lift=up*(1+(.24+.36*jogging)*Math.cos(PI*swing)*forwardTravel)*recovery*
+        (1-.29*soft)*(1-.35*transverse)*(1-.32*backwards)*ramp(.025,.92,v);
       const heel=.372*ramp(.49,.99,crouch)*(1-pace)*(k>0?1:0);
-      // Heel strike, flat support, then roll off the ball of the foot.
-      // Backpedalling reverses that sequence, sidestepping flattens it.
-      const rollOff=pace*(1-.61*soft)*forwardTravel;
-      const contactPhase=step/support;
-      const strike=.117+.092*fast,push=.21+.157*fast;
-      let toe=(swing?(-push+(strike+push)*pass):
-        strike*(1-ramp(0,.176,contactPhase))-push*ramp(.772,1,contactPhase))*rollOff
-        -up*(.112+.21*fast+.17*Math.cos(PI*swing))*(1-.46*soft)*(1-.48*strafe)-heel;
-      const width=stanceWidth-.066*pace+.057*strafe*pace+.026*air;
-      const split=stanceSplit-.128*pace+.133*strafe*pace+.043*air;
-      const nominalX=k*width+stride*sideTravel*pace;
-      const nominalZ=k*split-stride*forwardTravel*pace+.064*air;
-      let X=nominalX,Z=nominalZ;
-      const bearing=(k<0?.117:-.295)*(1-pace*.71)-.298*side;
+      const rollOff=(1-.47*soft)*forwardTravel*ramp(.10,.97,v);
+      const strike=.145-.103*jogging,push=.325+.144*jogging;
+      const heelTime=.162-.097*jogging,ballTime=.707+.12*jogging;
+      let toe=(plant?strike*(1-ramp(0,heelTime,tStance))-push*ramp(ballTime,1,tStance):
+        -push+(strike+push)*ramp(.21,.82,swing))*rollOff
+        -up*(.121+.316*jogging+.158*jogging*Math.cos(PI*swing))*gain*(1-.66*backwards)-heel;
+      const width=stanceWidth-.081*pace+.026*air+.502*span*strafe;
+      // The recovery leg folds under the body instead of mirroring the
+      // stance leg like a pair of scissors, especially on a lateral run.
+      const split=stanceSplit-.134*pace+.064*strafe*pace+.043*air;
+      const tuck=up*up*transverse*pace;
+      lift+=tuck*(.019+.043*fast);
+      let X=k*(width-(.031+.036*fast)*tuck)+stride*sideTravel;
+      let Z=k*split-stride*forwardTravel+.064*air+(.034+.074*k)*tuck;
+      const bearing=(k<0?.117:-.295)*(1-pace*.76)-(.29+.418*fast)*side;
       let heading=bearing;
-      // While supporting weight, keep the ankle in world space. Ease out the previous
-      // contact's correction during swing so sharp turns do not snap the boot.
-      if(reset||air>.12||pace<.09||dead||parking){leg.planted=false;leg.ex=leg.ez=leg.ey=0}
-      else if(!swing){
+      // A supporting boot holds a world-space footprint. Release smoothly
+      // on toe-off and start each new stride from the previous foothold.
+      if(!stepping){
+        leg.release=0;leg.planted=false;leg.ex=leg.ez=leg.ey=0
+      }else if(plant){
         if(!leg.planted){
-          leg.wx=track.x+co*X+si*Z;leg.wz=track.z+co*Z-si*X;
-          leg.heading=yaw+bearing;leg.planted=true;
+          const useOld=launch&&leg.contact;leg.release=0;
+          leg.wx=useOld?leg.startX:track.x+co*X+si*Z;
+          leg.wz=useOld?leg.startZ:track.z+co*Z-si*X;
+          leg.heading=useOld?leg.startYaw:yaw+bearing;leg.planted=true
         }
         const dx=leg.wx-track.x,dz=leg.wz-track.z;
         const ax=co*dx-si*dz-X,az=si*dx+co*dz-Z;
-        const weight=Math.min(1,.138/Math.max(.0001,Math.hypot(ax,az)))*ramp(.09,.54,pace);
+        const offAxis=Math.hypot(ax,az);
+        const weight=Math.min(1,.32/Math.max(.0001,offAxis));
+        if(starting>.32&&offAxis>.216){
+          // A planted boot must release before a reversal pulls the knee
+          // past the old footprint. Carry this small rise into the swing.
+          leg.release=Math.max(leg.release||0,.051*ramp(.216,.39,offAxis))
+        }
         leg.ex=ax*weight;leg.ez=az*weight;
-        leg.ey=Math.sin(leg.heading-yaw-bearing)*weight;
+        leg.ey=Math.max(-.52,Math.min(.52,signedAngle(leg.heading-yaw-bearing)))
       }else leg.planted=false;
+      if(leg.release)lift=Math.max(lift,leg.release*(1-ramp(.04,.28,swing)));
       if(leg.ex||leg.ez||leg.ey){
-        const fade=1-ramp(0,.75,swing);
-        X+=leg.ex*fade;Z+=leg.ez*fade;heading+=leg.ey*fade;
+        const fade=1-ramp(0,.66,swing);
+        X+=leg.ex*fade;Z+=leg.ez*fade;heading+=leg.ey*fade
+      }
+      if(stepping&&leg.contact&&starting<.206){
+        const f=1-ramp(0,.206,starting);
+        const dx=leg.startX-(plant?track.x:leg.originX),dz=leg.startZ-(plant?track.z:leg.originZ);
+        X+=(co*dx-si*dz-X)*f;Z+=(si*dx+co*dz-Z)*f;
+        heading+=signedAngle(leg.startYaw-yaw-heading)*f;
+        toe+=(leg.startToe-toe)*f;lift=lift*ramp(0,.125,starting)+leg.startLift*f
       }
       if(parking&&leg.contact){
         const lifting=pivot===leg,a=lifting?smooth(pivotTime):0;
@@ -8455,9 +8548,21 @@ function createOperator(THREE, team) {
       }
       // Remember the flat footprint, not the ankle raised by the roll. A foot
       // pivoting in place rotates about its contact patch instead of sliding.
-      if(!parking)X=k*Math.max(.053-.231*strafe,k*X);
-      leg.soleX=track.x+co*X+si*Z;leg.soleZ=track.z+co*Z-si*X;
-      leg.soleYaw=yaw+heading;leg.toe=toe;leg.clearance=lift;leg.contact=true;
+      if(!parking){
+        const clearance=.067-.108*transverse*up+(.016+.091*up)*fast*Math.max(0,-side)+.087*turning;
+        if(k*X<clearance)lift=Math.max(lift,.037*ramp(.002,.093,clearance-k*X));
+        X=k*Math.max(clearance,k*X)
+      }
+      // During a hard reversal, keep the ankle inside its reachable arc
+      // while the pelvis turns. Normal planted steps pass through unchanged.
+      if(stepping&&leg.contact&&!reset){
+        const offsetX=X-leg.prevX,offsetZ=Z-leg.prevZ;
+        const delta=Math.hypot(offsetX,offsetZ),limit=dt*(1.07+Math.max(rate,v));
+        if(delta>limit){
+          X=leg.prevX+offsetX*limit/delta;Z=leg.prevZ+offsetZ*limit/delta;
+          lift=Math.max(lift,Math.min(.046,(delta-limit)*.45))
+        }
+      }
       const pitchFoot=toe-air*(.31-.163*k);
       const footCos=Math.cos(pitchFoot),footSin=Math.sin(pitchFoot);
       const pivotZ=pitchFoot<0?-.18:.086;
@@ -8469,15 +8574,21 @@ function createOperator(THREE, team) {
       // Release that contact along the ground instead of stretching the knee.
       anchor.copy(base).applyQuaternion(hip.quaternion).add(hip.position);
       const radius=Math.hypot(X-anchor.x,Z-anchor.z);
-      const limit=Math.sqrt(Math.max(.0001,.893*.893-(H-anchor.y)**2));
+      const limit=Math.sqrt(Math.max(.0001,.878*.878-(H-anchor.y)**2));
       if(!dead&&radius>limit){
         X=anchor.x+(X-anchor.x)*limit/radius;
         Z=anchor.z+(Z-anchor.z)*limit/radius;
       }
+      leg.prevX=X-rollStep*Math.sin(heading);leg.prevZ=Z-rollStep*Math.cos(heading);
+      leg.soleX=track.x+co*leg.prevX+si*leg.prevZ;leg.soleZ=track.z+co*leg.prevZ-si*leg.prevX;
+      leg.soleYaw=yaw+heading;leg.toe=toe;leg.clearance=lift;leg.contact=true;
       tip.set(X,H,Z).sub(hip.position).applyQuaternion(invHip);
       tip.lerp(wrist.set(k*.259,-.77,k*.021-.001),d);
-      bend.set(k*(.182+.256*crouch+.46*d)+.139*side,.04,-1);
-      limb(leg.thigh,leg.shin,.429,.427);
+      bend.set(k*(.128+.256*crouch+.46*d)+(.094+.081*fast)*side,.04,-1);
+      const excess=base.distanceTo(tip)-.84;
+      const extensionScale=1+(excess<-.028?0:excess>.028?excess:(excess+.028)**2/.112)/.84;
+      limb(leg.thigh,leg.shin,.429*extensionScale,.427*extensionScale);
+      leg.thigh.scale.y*=extensionScale;leg.shin.scale.y*=extensionScale;
       leg.foot.position.copy(tip);
       leg.foot.rotation.set(pitchFoot,heading,0,'YXZ');
       leg.foot.quaternion.premultiply(invHip).slerp(rest.setFromEuler(angle.set(-.09,-k*.45,k*.29)),d);
@@ -14368,12 +14479,16 @@ function createView(canvas,quality,arena='port'){
  frustum.setFromProjectionMatrix(vp.multiplyMatrices(cam.projectionMatrix,cam.matrixWorldInverse));
  raidProps.update(S);footShade.count=0;
  for(let a of S.actors){let m=models[a.id];let show=a!==p&&onCamera(a);
+ const returning=!m.root.visible;
  m.root.visible=m.blob.visible=show;if(!show){m.shade(a,S.time,false);continue}
  m.root.position.set(a.x,a.y,a.z);m.root.rotation.y=a.yaw;
  m.blob.position.set(a.x,.04,a.z);
- m.update({index:a.id,focus:!!a.enemy,time:S.time+a.id*7.87,move:a.move,walking:!!a.walking,ground:a.ground!==false,sprint:a.sprint,kick:a.kick,flash:a.flash>0,dead:a.dead,crouch:a.crouch,pitch:a.pitch,use:a.use>0,
+ const elapsed=S.time-m.lastPoseTime;
+ m.lastPoseTime=S.time;
+ const motionDt=S.fast?Math.min(.1,dt*4):dt;
+ m.update({index:a.id,returning:returning||elapsed>.36||elapsed<0,focus:!!a.enemy,time:S.time+a.id*7.87,move:a.move,walking:!!a.walking,ground:a.ground!==false,sprint:a.sprint,kick:a.kick,flash:a.flash>0,dead:a.dead,crouch:a.crouch,pitch:a.pitch,use:a.use>0,
    aim:a.aim||0,lean:a.lean||0,air:a.air||0,reload:a.reload?clamp(1-a.reload/currentGun(a).reload):0,
-   weapon:a.weapon,blade:a.blade||'butterfly',knife:a.knife},dt);
+   weapon:a.weapon,blade:a.blade||'butterfly',knife:a.knife},motionDt);
  m.shade(a,S.time,true);
  if(quality&&a.y<.33&&dist(a,cam.position)<17){m.root.updateMatrixWorld(true);contactFeet(m)}
  }
@@ -16001,7 +16116,12 @@ function onEvent(t,o){
  switch(t){
  case 'sound':if(!S.fast||['win','lose','explode'].includes(o.type))soundEvent(o);break;
  case 'note':toast(o.text);break;
- case 'shot':view.shot(o);break;
+ case 'shot':{
+  // Draw the tracer from the displayed opponent. The ray and its endpoint
+  // have already been resolved against the original simulation poses.
+  const shown=S.mode==='duel'&&!o.a.you&&window.duelScene(S).actors.find(a=>a.id===o.a.id);
+  view.shot(shown?{...o,a:shown}:o);break
+ }
  case 'eject':view.eject(o.a);break;
  case 'burst':view.burst(o.x,o.y,o.z,o.kind);break;
  case 'explode':view.explode(o);break;
@@ -16251,7 +16371,7 @@ function frame(now){
  for(let i=0;i<n;i++){if(S.phase==='live'&&!paused)gear.tick(step);game.tick(step,keys);if(S.phase==='result'||S.phase==='buy'&&!S.preview)break}
  }
  buyControls.update();
- view.draw(S,dt,sx,sy);
+ view.draw(S.mode==='duel'?window.duelScene(S):S,dt,sx,sy);
  if(!S.preview||dirty){hud.draw(keys);gear.draw()}
  if(!paused&&(S.phase==='live'||S.preview))frameMeter.rendered(now,S.preview?'preview':'game');
  sx*=Math.exp(-dt*18);sy*=Math.exp(-dt*18);dirty=false
@@ -17524,6 +17644,48 @@ let room=null;
 const now=()=>performance.now(),valid=/^[DR][23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{11}$/;
 const fixed=x=>Math.round(x*10000)/10000;
 const finite=(n,lo,hi)=>Number.isFinite(n)&&n>=lo&&n<=hi;
+// Keep the simulation's own pose (including the precise pose used for a shot).
+// Only rendering sees this second actor. Health, equipment and recoil still come
+// directly from the simulated actor, and the local player is never interpolated.
+function duelMotion(state,actor,relay){
+ const model=Object.create(actor),scene=Object.create(state);
+ scene.actors=state.actors.map(a=>a===actor?model:a);
+ const fields=['x','y','z','yaw','pitch','crouch','lean','move','sprint','air','aim'];
+ const start=fields.map(k=>actor[k]),end=start.slice();
+ // Match the old pump's average pose age, shortening it when gunfire supplies
+ // more samples. A very short horizontal coast bridges the last few ms of the
+ // 16 ms timer quantization. Never extrapolate a landing, turn or crouch.
+ const normal=relay?100:40;
+ let at=-Infinity,lastFire=-Infinity,burstUntil=-Infinity,span=normal,coast=0;
+ function sample(t){
+  const age=(t-at)/span,u=clamp(age),walk=clamp(age,0,1+coast);
+  for(let i=0;i<fields.length;i++)model[fields[i]]=lerp(start[i],end[i],i===0||i===2?walk:u);
+  model.ground=model.air<.09;
+  return scene
+ }
+ function push(m){
+  const t=now(),packet=m.p;
+  sample(t);
+  if(m.k==='fire'){
+   if(t-lastFire<210)burstUntil=t+210;
+   lastFire=t
+  }
+  const duration=t<burstUntil?(relay?68:34):normal;
+  span+=clamp(duration-span,-12,12);
+  const reset=t-at>350||Math.hypot(packet[0]-model.x,packet[1]-model.y,packet[2]-model.z)>2;
+  const continuing=(packet[0]-end[0])*(packet[0]-model.x)+(packet[2]-end[2])*(packet[2]-model.z)>0;
+  for(let i=0;i<fields.length;i++){
+   const value=i===9?actor.air:packet[i];
+   start[i]=reset?value:model[fields[i]];
+   end[i]=i===3?start[i]+angleDelta(start[i],value):value
+  }
+  const stride=Math.hypot(end[0]-start[0],end[2]-start[2]);
+  coast=actor.hp&&continuing&&end[7]>.1&&stride>.003?Math.min((relay?18:14)/span,.082/stride):0;
+  at=t
+ }
+ return {push,draw:s=>s===state?sample(now()):s}
+}
+window.duelScene=s=>room?.inGame&&room.motion?room.motion.draw(s):s;
 const ownKit=()=>{const gun=GunLab.state.preferred;return [gun,GunLab.all[gun].mods,GunLab.all.pistol.mods]};
 function readKit(kit){
  if(!Array.isArray(kit)||!primaryKeys.includes(kit[0]))return null;
@@ -17578,6 +17740,7 @@ window.duelConnect=(code,host)=>{
  function seat(){
   remote=S.actors.find(a=>!a.you);remote.specs=c.other.specs;remote.primary=remote.weapon=c.other.gun;
   remote.enemy=S.p;S.duel.relay=relay;S.duel.latency=lag;
+  c.motion=duelMotion(S,remote,relay);
   S.duel.wait=S.round===1?3:1.2;
   deadline=now()+S.duel.wait*1000;
   goal=null;history=[];burstAt=-1;damage=null;echo=0;clearKeys();view.reset()
@@ -17644,7 +17807,8 @@ window.duelConnect=(code,host)=>{
   remote.reload=w!=='knife'&&finite(m.reload,0,8)?Math.min(m.reload,currentGun(remote,w).reload):0;
   remote.knife=w==='knife'&&Array.isArray(k)&&k.length===3&&['idle','draw','slash','stab','inspect'].includes(k[0])&&
    finite(k[1],0,4)&&Number.isInteger(k[2])&&finite(k[2],0,k[0]==='inspect'?2:1)?
-   {mode:k[0],age:k[1],variant:k[2]}:null
+   {mode:k[0],age:k[1],variant:k[2]}:null;
+  c.motion.push(m)
  }
  function sendState(){
   const since=now();
