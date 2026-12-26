@@ -9955,17 +9955,22 @@ function sightOrigin(a){
  return {x,y,z}
 }
 
+// Preserve the per-item run / sight speed ratios in CS2 weapons.vdata.
+// Our maps use a 7 m/s knife run to set the pace.
+const paceUnit=7/250;
+const mobility=(run,sighted=run)=>({speed:run*paceUnit,aimSpeed:sighted*paceUnit});
+const grenadeSpeed=245*paceUnit;
 const guns={
- dmr:{id:'SR-25',name:'精确射手步枪',price:3050,mag:15,res:60,delay:.215,reload:2.52,dmg:72,spread:.027,kick:.049,speed:4.51,fov:26},
- lmg:{id:'M249',name:'轻机枪',price:3150,mag:60,res:120,delay:.081,reload:4.36,dmg:36,spread:.0055,kick:.027,speed:4.06,fov:43},
- knife:{id:'翠锋',name:'蝴蝶刀',price:0,mag:0,res:0,speed:5.92,fov:70},
- ak:{id:'AK-47',name:'突击步枪',price:2550,mag:30,res:90,delay:.100,reload:2.38,dmg:43,spread:.0036,kick:.031,speed:4.78,fov:49},
- awm:{id:'AWM',name:'栓动狙击枪',price:3950,mag:5,res:25,delay:1.50,reload:3.16,dmg:161,spread:.064,kick:.097,speed:3.96,fov:15},
- carbine:{id:'M416',name:'短卡宾枪',price:1950,mag:28,res:112,delay:.086,reload:1.94,dmg:32,spread:.0038,kick:.0185,speed:5.17,fov:48},
- rifle:{id:'M4A4',name:'突击步枪',price:2250,mag:30,res:90,delay:.09,reload:2.16,dmg:37,spread:.0027,kick:.022,speed:4.95,fov:47},
- smg:{id:'MP5K',name:'冲锋枪',price:1350,mag:32,res:128,delay:.07,reload:1.67,dmg:28,spread:.006,kick:.013,speed:5.35,fov:51},
- sniper:{id:'SSG 08',name:'狙击步枪',price:3650,mag:6,res:24,delay:1.18,reload:2.83,dmg:139,spread:.049,kick:.073,speed:4.2,fov:19},
- pistol:{id:'P92',name:'半自动手枪',price:0,mag:14,res:56,delay:.158,reload:1.42,dmg:34,spread:.0048,kick:.031,speed:5.55,fov:51}
+ dmr:{id:'SR-25',name:'精确射手步枪',price:3050,mag:15,res:60,delay:.215,reload:2.52,dmg:72,spread:.027,kick:.049,...mobility(215,120),fov:26},
+ lmg:{id:'M249',name:'轻机枪',price:3150,mag:60,res:120,delay:.081,reload:4.36,dmg:36,spread:.0055,kick:.027,...mobility(195),fov:43},
+ knife:{id:'翠锋',name:'蝴蝶刀',price:0,mag:0,res:0,...mobility(250),fov:70},
+ ak:{id:'AK-47',name:'突击步枪',price:2550,mag:30,res:90,delay:.100,reload:2.38,dmg:43,spread:.0036,kick:.031,...mobility(215),fov:49},
+ awm:{id:'AWM',name:'栓动狙击枪',price:3950,mag:5,res:25,delay:1.50,reload:3.16,dmg:161,spread:.064,kick:.097,...mobility(200,100),fov:15},
+ carbine:{id:'M416',name:'短卡宾枪',price:1950,mag:28,res:112,delay:.086,reload:1.94,dmg:32,spread:.0038,kick:.0185,...mobility(220,150),fov:48},
+ rifle:{id:'M4A4',name:'突击步枪',price:2250,mag:30,res:90,delay:.09,reload:2.16,dmg:37,spread:.0027,kick:.022,...mobility(225),fov:47},
+ smg:{id:'MP5K',name:'冲锋枪',price:1350,mag:32,res:128,delay:.07,reload:1.67,dmg:28,spread:.006,kick:.013,...mobility(235,220),fov:51},
+ sniper:{id:'SSG 08',name:'狙击步枪',price:3650,mag:6,res:24,delay:1.18,reload:2.83,dmg:139,spread:.049,kick:.073,...mobility(230),fov:19},
+ pistol:{id:'P92',name:'半自动手枪',price:0,mag:14,res:56,delay:.158,reload:1.42,dmg:34,spread:.0048,kick:.031,...mobility(240),fov:51}
 },primaryKeys=['rifle','smg','sniper','ak','carbine','awm','dmr','lmg'],shop=[...primaryKeys.slice(0,6),'armor','smoke','kit','dmr','lmg'],prices={armor:650,smoke:300,kit:400},teamName={blue:'守卫队',gold:'突击队'},other=t=>t==='blue'?'gold':'blue';
 
 // Weapon data is purely virtual. Active loadouts are snapshotted at round start.
@@ -10047,6 +10052,11 @@ const GunLab=(()=>{
   t=tune('stock');times({ads:1-.09*t,side:1-.12*t,stability:1-.12*t});
   t=tune('mag');times({speed:1-.045*t,reload:1-.11*t});
   t=tune('laser');times({speed:1-.04*t,hip:1-.21*t});
+  // Lightweight parts still help, with diminishing gains as we approach knife speed.
+  const factory=guns[k],boost=w.speed-factory.speed,room=guns.knife.speed-factory.speed;
+  if(boost>0)w.speed=factory.speed+boost*room/(boost+room);
+  const sighted=w.scoped&&!zoom?150*paceUnit:factory.aimSpeed;
+  w.aimSpeed=w.speed*(sighted/factory.speed);
   w.spread*=w.accuracy;
   w.adsMs=Math.round(2302.585/w.ads);
   w.rpm=Math.round(60/w.delay);
@@ -10785,7 +10795,8 @@ function projectiles(dt){
  if(d<r){if(d>.0001){a.x+=u*(r/d-1);a.z+=v*(r/d-1)}else{a.x=x;a.z=z}}}
  a.x=clamp(a.x,-24.62,24.62);a.z=clamp(a.z,-28.62,28.62);
  const delta=Math.hypot(a.x-x,a.z-z);
- a.move=lerp(a.move,clamp(delta/(dt*4.35)),1-Math.exp(-dt*14));
+ const strideSpeed=a.you?guns.rifle.speed:4.35;
+ a.move=lerp(a.move,clamp(delta/(dt*strideSpeed)),1-Math.exp(-dt*14));
  // Only count grounded strides. A quiet approach must not bank a long
  // silent first stride when the player releases the walk key.
  if(a.you&&S.silent)a.step=.18;
@@ -10936,16 +10947,19 @@ function projectiles(dt){
  let action=(k.KeyE||k.gearPlant&&a.heldGear==='bomb')&&!x&&!z&&!k.Space?available(a):null;use(a,action,dt);
  if(S.phase!=='live')return;
  const w=currentGun(a);aimWeapon(a,k,w,dt);
- let speed=w.speed*(c?.34:a.walking?.52:1)*(1-a.aim*.38)*(a.use?0:1)*(1-.29*Math.abs(a.lean))/l,
+ // A held grenade or bomb occupies its own slot even though the gun stays equipped.
+ const runSpeed=a.heldGear?(a.heldGear==='bomb'?guns.knife.speed:grenadeSpeed):w.speed;
+ const pace=a.heldGear?runSpeed:lerp(runSpeed,w.aimSpeed,a.aim);
+ const speed=pace*(c?.34:a.walking?.52:1)*(a.use?0:1)*(1-.29*Math.abs(a.lean))/l,
  s=Math.sin(a.yaw),co=Math.cos(a.yaw),vx=(x*co-z*s)*speed,vz=(-z*co-x*s)*speed;
  const reverse=vx*a.vx+vz*a.vz<-.1;
- const accel=!a.ground?4.8:!x&&!z?49:reverse?46:running?25:33;
+ const accel=!a.ground?4.8:!x&&!z?61:reverse?56:running?32:36;
  const u=1-Math.exp(-dt*accel);
  a.vx=lerp(a.vx,vx,u);a.vz=lerp(a.vz,vz,u);
  if(!x&&!z&&Math.hypot(a.vx,a.vz)<.026)a.vx=a.vz=0;
  if(k.jump&&a.ground&&!a.use){a.vy=6.95;a.ground=false;sound('jump')}k.jump=false;
  let was=a.ground,priorY=a.y;a.vy-=dt*18;a.y+=a.vy*dt;
- a.travel=move(a,a.vx,a.vz,dt,priorY)/(dt*w.speed);
+ a.travel=move(a,a.vx,a.vz,dt,priorY)/(dt*runSpeed);
  a.landing=Math.max(0,a.landing-dt*9.4);
  // The weapon stays available during a run. ADS, leaning and firing
  // suppress its lowered pose without interrupting horizontal momentum.
@@ -14858,15 +14872,15 @@ function createWorkshop(){
   let base=values(orig),now=values(stats);
   const measures=[
    ['射程',85,'m',1],['垂直控枪',100,'',0],['稳定性',100,'',0],['腰射精度',100,'',0],
-   ['开镜',350,'ms',0,true],['换弹',key==='lmg'?6:4.5,'s',2,true],['移速',6,'m/s',2],['弹容量',key==='lmg'?80:52,'',0]
+   ['开镜',350,'ms',0,true],['换弹',key==='lmg'?6:4.5,'s',2,true],['移速',guns.knife.speed,'m/s',2],['弹容量',key==='lmg'?80:52,'',0]
   ];
   $('metricGrid').innerHTML=measures.map(([label,max,unit,dec,reverse],i)=>{
    const v=+now[i].toFixed(dec),b=+base[i].toFixed(dec),delta=+(v-b).toFixed(dec);
    const grade=(delta>0)!==!!reverse?'good':'bad';
    const start=Math.min(v,b),diff=Math.abs(delta);
-   return '<div class="dataPoint" data-measure="'+i+'"><div>'+label+'<b>'+v+unit+'</b>'+(delta?'<em class="'+grade+'">'+signed(delta)+'</em>':'')+'</div><i><span style="width:'+clamp(start/max*100,0,100)+'%"></span><u class="'+grade+'" style="left:'+clamp(start/max*100,0,100)+'%;width:'+clamp(diff/max*100,0,100-start/max*100)+'%"></u></i></div>'
+   return '<div class="dataPoint" data-measure="'+i+'"><div>'+label+'<b>'+(i===6?v.toFixed(2)+' ':v)+unit+'</b>'+(delta?'<em class="'+grade+'">'+signed(delta)+'</em>':'')+'</div><i><span style="width:'+clamp(start/max*100,0,100)+'%"></span><u class="'+grade+'" style="left:'+clamp(start/max*100,0,100)+'%;width:'+clamp(diff/max*100,0,100-start/max*100)+'%"></u></i></div>'
   }).join('');
-  $('cartridge').textContent='基础伤害 '+stats.dmg+'　 /　'+stats.rpm+' 发/分　 /　倍率 '+stats.zoom.toFixed(2)+'×';
+  $('cartridge').textContent='伤害 '+stats.dmg+'　/　'+stats.rpm+' 发/分　/　'+stats.zoom.toFixed(2)+'×　/　开镜移速 '+stats.aimSpeed.toFixed(2)+' m/s';
   const bank=lab.state.sets[key],changed=lab.code(key,bank.slots[index])!==lab.code(key,mods);
   $('fitStatus').innerHTML='<strong>方案 '+(index+1)+'</strong>　'+(changed?'未保存的改动':index===bank.active?'当前使用':'未装备')+'<br>'+(fromShop()&&S.p.primary!==key&&key!=='pistol'?'装备时使用本回合资金购买枪械。':'配件免费，可在靶场试射后保存。')
  }
@@ -16150,12 +16164,12 @@ window.duelConnect=(code,host)=>{
  // only drive the character model and never enter hit or damage calculations.
  function animation(a){
   const k=a.knife;
-  return {b:+(a.blade==='m9'),air:fixed(a.air||0),reload:fixed(a.reload||0),
+  return {b:+(a.blade==='m9'),walk:!!a.walking,air:fixed(a.air||0),reload:fixed(a.reload||0),
    knife:a.weapon==='knife'&&k?[k.mode,fixed(k.age),k.variant]:undefined}
  }
  function readAnimation(m){
   const w=m.p[9],k=m.knife;
-  remote.blade=m.b===1?'m9':'butterfly';
+  remote.blade=m.b===1?'m9':'butterfly';remote.walking=m.walk===true;
   remote.air=finite(m.air,0,1.01)?m.air:0;
   remote.reload=w!=='knife'&&finite(m.reload,0,8)?Math.min(m.reload,currentGun(remote,w).reload):0;
   remote.knife=w==='knife'&&Array.isArray(k)&&k.length===3&&['idle','draw','slash','stab','inspect'].includes(k[0])&&
