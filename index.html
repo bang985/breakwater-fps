@@ -49,6 +49,8 @@ label{height:4.5em}input{margin-left:auto;width:47%;accent-color:var(--orange);c
 .sensTrack input::-moz-range-thumb{box-sizing:border-box;width:1em;height:1em;border-radius:50%;background:#ffb25f;border:2px solid #ffe3c6;box-shadow:0 0 0 2px #15222ccc}
 .sensTrack input:hover,.sensTrack input:active{filter:brightness(1.22)}
 #pause .sensitivity{margin-bottom:1.16em}
+#frameReadout{position:fixed;right:8px;top:4px;z-index:17;background:#09141bc7;border-left:2px solid #6af2be;color:#e2fff5;pointer-events:none;user-select:none;font:600 clamp(10px,.8vw,14px)/1.55 var(--mono);padding:0 .6em;letter-spacing:.02em;font-variant-numeric:tabular-nums}
+#options #refreshHint{font-size:.83em;color:#aac8d9;line-height:1.6;margin:.5em 0}
 #options .sensitivity{padding:.17em 0 .78em;border-bottom:1px solid #b7d6ee24}
 #options .sensTitle label{font-size:1em;color:inherit;font-weight:400;letter-spacing:0}
 #options .sensTrack{margin-top:.42em}
@@ -439,7 +441,7 @@ canvas.night.darkScene{filter:grayscale(1) brightness(2.07) contrast(.975) sepia
 <symbol id="arr" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
 <symbol id="cross" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
 </defs></svg>
-<canvas id="world" tabindex="-1" aria-label="对战视角" style="outline:none;cursor:none"></canvas><canvas id="hud"></canvas>
+<canvas id="world" tabindex="-1" aria-label="对战视角" style="outline:none;cursor:none"></canvas><canvas id="hud"></canvas><output id="frameReadout" hidden aria-live="off"></output>
 <section id="home" class="layer">
 <div id="poster"></div><div class="scrim"></div>
 <header><div class="wordmark"><svg><use href="#logo"/></svg>BREAKWATER</div>
@@ -563,6 +565,9 @@ canvas.night.darkScene{filter:grayscale(1) brightness(2.07) contrast(.975) sepia
 <label>鼠标模式<select id="mouseMode"><option value="auto">自动锁定</option><option value="window">窗口跟随</option></select></label>
 <label>音效音量<input id="vol" type="range" min="0" max="100"><b id="volLabel"></b></label>
 <label>渲染精度<select id="quality"><option value="0">流畅</option><option value="1">均衡</option><option value="2">高清</option></select></label>
+<label>高刷优化<select id="adaptive"><option value="1">优先流畅 · 动态场景精度</option><option value="0">固定场景精度</option></select></label>
+<label>实时帧率 · F8<select id="showFps"><option value="1">显示</option><option value="0">隐藏</option></select></label>
+<p id="refreshHint">帧率跟随屏幕，游戏不设上限。动态模式在高刷屏掉帧时降低场景精度，手部、武器和准星保持清晰。</p>
 <label>准星颜色<select id="color"><option value="#66ffc8">薄荷绿</option><option value="#ffdc4c">亮黄</option><option value="#ffffff">白色</option></select></label>
 <label>屏幕模式<button id="fs" class="secondary">切换全屏</button></label>
 <details><summary>制作信息</summary><p>原创场景、模型和音效。使用 Three.js r160 和 Poly Haven 天空及材质。好友直连使用 PeerJS，备用中继使用 EMQX 公共测试服务。仅创建或加入房间时启用联机。主菜单插画使用内置图像生成工具制作。</p><pre>Poly Haven · CC0
@@ -7601,6 +7606,12 @@ function createSfx() {
 const PI=Math.PI,TAU=PI*2,clamp=(n,a=0,b=1)=>Math.max(a,Math.min(b,n)),lerp=(a,b,k)=>a+(b-a)*k,
  dist=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z),angleDelta=(a,b)=>Math.atan2(Math.sin(b-a),Math.cos(b-a)),yawTo=(a,b)=>Math.atan2(a.x-b.x,a.z-b.z),
  eye=p=>p.y+1.61-.38*p.crouch,dir=(yaw,pitch)=>({x:-Math.sin(yaw)*Math.cos(pitch),y:Math.sin(pitch),z:-Math.cos(yaw)*Math.cos(pitch)});
+// Use the display timestamp for elapsed time. Each render gets at least
+// one simulation step even above 240 Hz. Bound catch-up work on slow GPUs.
+function simulationSteps(dt){
+ const high=Math.ceil(dt*240-.03);
+ return Math.max(1,Math.min(high,Math.max(4,Math.ceil(dt*120))));
+}
 const arenas={
  port:{name:'外港货站',en:'PIER 08',tag:'集装箱堆场 · 三线交火',label:'CONTAINER TERMINAL'},
  citadel:{name:'白崖要塞',en:'WHITECLIFF',tag:'山城拱廊 · 庭院争夺',label:'HIGHLAND CITADEL'}
@@ -8214,7 +8225,10 @@ function createGame(event){
  if(sfx==='contact')strike(a,m.mode==='stab');else sound(sfx)}}
  if(m.age>=t[0]){
  if(m.mode==='slash'||m.mode==='stab')a.cd=0;
- bladeAction(a,m.queue||k.KeyF||S.preview?'inspect':'idle')}}
+ bladeAction(a,m.queue||k.KeyF||S.preview?'inspect':'idle');
+ // Carry fractional time across continuous inspection loops. Input-driven
+ // attacks and their damage windows always start on the current input.
+ if(a.knife.mode==='inspect'&&(m.mode==='inspect'||m.mode==='draw'))a.knife.age=m.age-t[0]}}
  
 // Context actions are shared across both missions. Only the player can issue orders.
 function ability(){
@@ -8675,11 +8689,12 @@ function createLens(T,renderer,sky){
  return {
   get image(){return rt?.texture||null},
   setSky(value){sky=value},
-  resize(quality){
+  resize(quality,scale=1){
    if(rt){rt.dispose();rt=null}
    sky.material.uniforms.outputDisplay.value=quality===0?1:0;
    if(!quality)return;
-   const {width:w,height:h}=renderer.domElement;
+   const w=Math.max(1,Math.round(renderer.domElement.width*scale));
+   const h=Math.max(1,Math.round(renderer.domElement.height*scale));
    rt=new T.WebGLRenderTarget(w,h,{depthBuffer:true,stencilBuffer:false,samples:Math.min(quality===2?4:2,renderer.capabilities.maxSamples),minFilter:T.LinearFilter,magFilter:T.LinearFilter});
    rt.depthTexture=new T.DepthTexture(w,h,T.UnsignedIntType);
    rt.depthTexture.minFilter=rt.depthTexture.magFilter=T.NearestFilter;
@@ -9485,8 +9500,28 @@ function createView(canvas,quality,arena='port'){
  const scene=new T.Scene(),cam=new T.PerspectiveCamera(71,innerWidth/innerHeight,.039,260);
  cam.rotation.order='YXZ';const exterior=typeof outdoor==='function'?outdoor(T,scene,renderer):null;
  const stages={},arm=createArsenal(T);let active,background,lens;
+ // In the shop the world stops while the held knife continues to move.
+ // Save just the background in display space. Live play never reuses it.
+ let sceneScale=1,previewFrame=null;
+ const previewQuad=new T.Scene(),previewCamera=new T.OrthographicCamera(-1,1,1,-1,0,1);
+ const copyMaterial=new T.ShaderMaterial({depthWrite:false,depthTest:false,uniforms:{image:{value:null}},
+  vertexShader:'varying vec2 tc;void main(){tc=uv;gl_Position=vec4(position.xy,0.,1.);}',
+  fragmentShader:'uniform sampler2D image;varying vec2 tc;void main(){gl_FragColor=texture2D(image,tc);}'});
+ const copyPlane=new T.Mesh(new T.PlaneGeometry(2,2),copyMaterial);
+ copyPlane.frustumCulled=false;previewQuad.add(copyPlane);
+ function invalidatePreview(){
+  if(!previewFrame)return;
+  previewFrame.dispose();previewFrame=null;copyMaterial.uniforms.image.value=null
+ }
+ canvas.addEventListener('webglcontextrestored',invalidatePreview);
+ function setSceneScale(scale){
+  if(!lens||quality===0||sceneScale===scale)return;
+  sceneScale=scale;
+  lens.resize(quality,scale)
+ }
  function selectMap(key){
   if(active===key)return false;
+  invalidatePreview();
   if(active)stages[active].root.visible=false;
   if(!stages[key]){
    const root=new T.Group();root.name=key;walls.length=0;
@@ -9495,7 +9530,7 @@ function createView(canvas,quality,arena='port'){
   }
   const {root,stage,bounds}=stages[key];root.visible=true;active=key;
   walls.length=0;walls.push(...bounds);background=stage;scene.fog=root.fog;renderer.shadowMap.needsUpdate=true;
-  if(lens){lens.setSky(stage.sky);lens.resize(quality)}
+  if(lens){lens.setSky(stage.sky);lens.resize(quality,sceneScale)}
   return true
  }
  selectMap(arena);
@@ -9523,6 +9558,7 @@ function createView(canvas,quality,arena='port'){
  const keyLight=arm.scene.children.find(m=>m.isDirectionalLight);
  function sunlit(p,h){return wallRay(p.x,h,p.z,-30,46,20,1)===1}
  function resize(q=quality){
+ invalidatePreview();sceneScale=1;
  quality=q;let target=[1024,1600,2560][quality];ratio=Math.min(devicePixelRatio||1,target/innerWidth,Math.sqrt(target*target*.7/(innerWidth*innerHeight)));
  renderer.setPixelRatio(ratio);renderer.setSize(innerWidth,innerHeight,false);cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();lens?.resize(q)}
  resize();
@@ -9609,12 +9645,16 @@ function createView(canvas,quality,arena='port'){
  for(let i=0;i<(victim?4:6);i++)particle(hit,new T.Vector3(Math.random()*2-1-d.x,Math.random()*2.7+.24,Math.random()*2-1-d.z),.015+Math.random()*.02,victim?cold:(i<2?hot:gray),.13+Math.random()*.24)
  }
  function explode(b){for(let i=0;i<95;i++)particle(new T.Vector3(b.x,.4,b.z),new T.Vector3(Math.random()*28-14,Math.random()*18,Math.random()*28-14),Math.random()*.38+.14,i%3?hot:cold,1+Math.random())}
- function reset(){laser.clear();tactical.reset();for(const m of models){m.root.visible=m.blob.visible=false;m.shade(null,0,false)}for(let o of [...trails,...marks,...particles])o.visible=false;step=0}
+ function reset(){invalidatePreview();laser.clear();tactical.reset();for(const m of models){m.root.visible=m.blob.visible=false;m.shade(null,0,false)}for(let o of [...trails,...marks,...particles])o.visible=false;step=0}
  function draw(S,dt,sx,sy){
  let p=S.watching||S.p,gun=currentGun(p),aim=p.aim,low=p.dead>.01;
+ const inspect=S.phase==='buy'&&S.preview&&p.weapon==='knife'&&!low;
+ if(!inspect&&previewFrame)invalidatePreview();
  step+=p.move*dt*(10.7+2.4*p.sprint);
  const motion=opts.motion??.48;
  let bob=motion*Math.sin(step*1.36)*p.move*(.021+.017*p.sprint)*(1-aim)*(1-.81*p.crouch)*(1-p.air);
+ const reuse=inspect&&previewFrame;
+ if(!reuse){
  canvas.classList.toggle('night',!!S.night);canvas.classList.toggle('darkScene',!!S.dusk);
  cam.position.copy(sightOrigin(p));cam.position.y+=bob-p.dead*1.19;
  cam.rotation.set(p.pitch-p.dead*.23,p.yaw,p.dead*.65-(p.lean||0)*.125+Math.cos(step)*p.move*.004*motion);
@@ -9639,18 +9679,28 @@ function createView(canvas,quality,arena='port'){
  }
  for(let m of particles)if(m.visible){m.life-=dt;m.vel.y-=dt*9;m.position.addScaledVector(m.vel,dt);m.rotation.x+=dt*8;m.rotation.z+=dt*14;if(m.life<=0||m.position.y<0)m.visible=false}
  for(let m of trails)if(m.visible){m.life-=dt;m.material.opacity=Math.max(0,m.life*8);if(m.life<=0)m.visible=false}
+ }
  const scope=gun.scoped&&aim>.86,held=p.weapon==='knife'?(p.blade==='m9'?bayonet:butterfly):arm;
  if(!low&&(!scope||gun.mods?.laser)){
  keyLight.intensity=lerp(keyLight.intensity,S.dusk?.74:sunlit(p,eye(p))?3.84:.55,1-Math.exp(-dt*9));
  held.update({aspect:cam.aspect,cycle:p.cycle||0,empty:p.ammo[p.weapon]?.mag===0,motion,inspect:p.inspect,lean:p.lean,rounds:p.ammo[p.weapon]?.mag,knife:p.knife,use:p.use,step,light:keyLight.intensity,time:S.time,weapon:p.weapon,mods:gun.mods||{},move:p.move,sprint:p.sprint,crouch:p.crouch,aim,reload:p.reload?1-p.reload/gun.reload:0,kick:p.kick*(gun.kick?gun.kick/guns[p.weapon].kick:1),flash:p.flash>0,swayX:sx,swayY:sy,air:p.air,swap:Math.max(p.swap/.31,p.use?.87:0)},dt);
  }
+ if(reuse){
+  renderer.render(previewQuad,previewCamera)
+ }else{
  lighting(S,background,p);
  if(!low&&held===arm&&gun.mods?.laser&&!p.use)laser.update(cam,S.night,S.smokes);else laser.clear();
  if(lens)lens.render(scene,cam);else{renderer.clear();renderer.render(scene,cam)}
+ if(inspect){
+  previewFrame=new T.FramebufferTexture(canvas.width,canvas.height);
+  renderer.copyFramebufferToTexture(new T.Vector2(),previewFrame);
+  copyMaterial.uniforms.image.value=previewFrame
+ }
+ }
  if(!scope&&!low){if(held===arm)arm.setSceneImage(lens?.image||null);renderer.clearDepth();renderer.render(held.scene,held.camera)}
  }
  function project(x,y,z){let u=v.set(x,y,z).project(cam);if(u.z>=1||u.z<=-1)return null;return [(u.x+1)*innerWidth/2,(1-u.y)*innerHeight/2]}
- return {resize,draw,shot,eject,explode,reset,project,cam,renderer,scene,selectMap,burst:tactical.burst,laser}
+ return {resize,setSceneScale,draw,shot,eject,explode,reset,project,cam,renderer,scene,selectMap,burst:tactical.burst,laser}
 }
 
 // The eyepiece is static at each pixel density. Draw the reticle separately
@@ -10734,7 +10784,7 @@ function createRange({renderer,arm,environment,root,exit}){
  function frame(now){
   if(!active)return;
   const dt=limit((now-last)*.001,.00001,.095);last=now;
-  const steps=Math.max(1,Math.ceil(dt*120-1e-8)),step=dt/steps,{p,keys}=shooter;
+  const steps=simulationSteps(dt),step=dt/steps,{p,keys}=shooter;
   for(let i=0;i<steps;i++){
    clock+=step;
    p.lean+=((+!!keys.KeyX)-(+!!keys.KeyZ)-p.lean)*(1-Math.exp(-step*16));
@@ -10745,7 +10795,7 @@ function createRange({renderer,arm,environment,root,exit}){
    }
    shooter.tick(step)
   }
-  draw(dt);handle=requestAnimationFrame(frame)
+  draw(dt);frameMeter.rendered(now,'range');handle=requestAnimationFrame(frame)
  }
  function leave(){if(!active||closed)return;closed=true;exit()}
  function turn(dx,dy){
@@ -10852,11 +10902,11 @@ function createRange({renderer,arm,environment,root,exit}){
   });
   bind(window,'blur',()=>{mouse.clear();releaseInputs()});
   bind(window,'mouseout',e=>{if(!e.relatedTarget&&!owned){pan.stop();mouseX=mouseY=null}});
-  clearTargets();resize();draw(1/60);last=performance.now();handle=requestAnimationFrame(frame)
+  frameMeter.inRange=true;clearTargets();resize();draw(1/60);last=performance.now();handle=requestAnimationFrame(frame)
  }
  function stop(){
   if(!active)return;
-  active=false;pan.stop();cancelAnimationFrame(handle);clearTimeout(lockTimeout);controller.abort();
+  active=false;frameMeter.inRange=false;frameMeter.hide();pan.stop();cancelAnimationFrame(handle);clearTimeout(lockTimeout);controller.abort();
   laser?.dispose();laser=null;screen.classList.remove('night');
   if(document.pointerLockElement===screen)document.exitPointerLock();
   back.hidden=reset.hidden=hud.hidden=true;
@@ -10869,7 +10919,7 @@ function createRange({renderer,arm,environment,root,exit}){
 
 'use strict';
 const $=id=>document.getElementById(id),show=(id,yes=true)=>$(id).hidden=!yes,all=s=>Array.from(document.querySelectorAll(s));
-const opts={adsSens:100,scopeSens:100,motion:.48,aimType:'hold',dusk:false,arena:'port',role:'scout',side:'blue',difficulty:1,sens:100,vol:54,quality:1,color:'#66ffc8',mouseMode:'auto'};
+const opts={adaptive:1,showFps:1,adsSens:100,scopeSens:100,motion:.48,aimType:'hold',dusk:false,arena:'port',role:'scout',side:'blue',difficulty:1,sens:100,vol:54,quality:1,color:'#66ffc8',mouseMode:'auto'};
 try{Object.assign(opts,JSON.parse(localStorage.getItem('breakwater-pier8-preferences')||'{}'))}catch{}
 // Version 2 automatically assigned toggle to every web profile. Restore hold
 // once for those saves, then retain any subsequent selection.
@@ -10886,18 +10936,19 @@ let sx=0,sy=0,frameTime=performance.now(),toastTimer=0,keyLock=false,releaseAt=0
 // from the simulation so a slow world draw doesn't discard mouse movement.
 function createEdgePan(apply){
  let token=0,last=0,u=0,v=0;
- function stop(){if(token)clearInterval(token);token=0;u=v=0}
+ function stop(){if(token)cancelAnimationFrame(token);token=0;u=v=0}
  function tick(){
   if(document.pointerLockElement||document.hidden){stop();return}
   const now=performance.now(),dt=Math.min(.18,(now-last)/1000);last=now;
-  if(dt>0)apply(u*dt*2940,v*dt*1690)
+  if(dt>0)apply(u*dt*2940,v*dt*1690);
+  if(token)token=requestAnimationFrame(tick)
  }
  function move(x,y){
   const margin=Math.min(38,innerHeight*.046);
   const near=(v,n)=>clamp((v-n+margin)/margin)**2-clamp((margin-v)/margin)**2;
   u=near(x,innerWidth);v=near(y,innerHeight);
   if(!u&&!v){stop();return}
-  if(!token){last=performance.now();token=setInterval(tick,12)}
+  if(!token){last=performance.now();token=requestAnimationFrame(tick)}
  }
  return {move,stop}
 }
@@ -10965,13 +11016,19 @@ function save(){
  storePrefs();
  audioFx.setVolume(opts.vol/100);icon($('volume'),opts.vol>0?'audio':'mute');
  $('volLabel').textContent=opts.vol+'%';
- for(let s of ['vol','quality','color','mouseMode'])$(s).value=String(opts[s]);
+ for(let s of ['vol','quality','adaptive','showFps','color','mouseMode'])$(s).value=String(opts[s]);
  for(let b of all('[data-side]')){let selected=b.dataset.side===opts.side;b.classList.toggle('selected',selected);b.setAttribute('aria-pressed',selected)}
  $('level').textContent=['入门','标准','精英'][opts.difficulty]
 }
 save()
-for(let id of ['vol','quality','color','mouseMode'])$(id).oninput=()=>{
- opts[id]=['color','mouseMode'].includes(id)?$(id).value:+$(id).value;save();if(id==='quality'&&view){view.resize(opts.quality);dirty=true}}
+for(let id of ['vol','quality','adaptive','showFps','color','mouseMode'])$(id).oninput=()=>{
+ opts[id]=['color','mouseMode'].includes(id)?$(id).value:+$(id).value;save();
+ if(id==='showFps')frameMeter.hide();
+ if(id==='adaptive'||id==='quality'){
+  frameMeter.resetQuality();
+  if(view){view.resize(opts.quality);dirty=true}
+ }
+}
 for(let b of all('[data-side]'))b.onclick=()=>{if(running&&S.round>1)return;opts.side=b.dataset.side;save();if(running&&S.phase==='buy'&&S.mode!=='raid')game.init(opts.side,opts.difficulty,'bomb',opts)}
 $('lower').onclick=()=>{opts.difficulty=(opts.difficulty+2)%3;save()}
 $('higher').onclick=()=>{opts.difficulty=(opts.difficulty+1)%3;save()}
@@ -10994,7 +11051,7 @@ $('controls').onclick=$('pauseHelp').onclick=$('shopHelp').onclick=()=>info('hel
 $('settings').onclick=$('pauseSettings').onclick=()=>info('options');
 $('close').onclick=closeInfo;$('info').onclick=e=>{if(e.target===$('info'))closeInfo()};
 document.querySelector('.bindings').innerHTML=[
- ['移动','W A S D'],['瞄准方向','移动鼠标'],['开火','鼠标左键'],['开镜','右键 / 按住 B'],['装填弹药','R'],['主武器 / 手枪','1 / 2'],['拔出近战武器','3'],['切换 M9 / 蝴蝶刀','战斗或试刀时按 6'],['检视枪械或翻刀','F · 翻刀可长按'],['轻砍 / 重刺','左键 / 右键'],['重新拔刀','R 或 3'],['上把武器','Q'],['切换武器','滚轮'],['破片雷 / 闪光弹','4 / 5'],['投掷烟雾弹','G'],['左右侧身','按住 Z / X'],['开关夜视','I'],['兵种技能','V'],['标记 / 指挥','T 或中键'],['切换单发 / 连发','N'],['取情报 / 撤离','按住 E'],['跳跃','空格'],['跑步','按住 Shift'],['蹲下','按住 Ctrl 或 C'],['安装 / 拆除','按住 E'],['战绩或背包','按住 Tab'],['搜打撤急救','H'],['搜索物资','按住 E'],['枪械工坊','整备时按 B'],['整备时购买','1 ~ 0 / -'],['进入战场','空格 / 回车'],['重新锁定鼠标','L']
+ ['移动','W A S D'],['瞄准方向','移动鼠标'],['开火','鼠标左键'],['开镜','右键 / 按住 B'],['装填弹药','R'],['主武器 / 手枪','1 / 2'],['拔出近战武器','3'],['切换 M9 / 蝴蝶刀','战斗或试刀时按 6'],['检视枪械或翻刀','F · 翻刀可长按'],['轻砍 / 重刺','左键 / 右键'],['重新拔刀','R 或 3'],['上把武器','Q'],['切换武器','滚轮'],['破片雷 / 闪光弹','4 / 5'],['投掷烟雾弹','G'],['左右侧身','按住 Z / X'],['开关夜视','I'],['兵种技能','V'],['标记 / 指挥','T 或中键'],['切换单发 / 连发','N'],['取情报 / 撤离','按住 E'],['跳跃','空格'],['跑步','按住 Shift'],['蹲下','按住 Ctrl 或 C'],['安装 / 拆除','按住 E'],['战绩或背包','按住 Tab'],['搜打撤急救','H'],['搜索物资','按住 E'],['枪械工坊','整备时按 B'],['整备时购买','1 ~ 0 / -'],['进入战场','空格 / 回车'],['重新锁定鼠标','L'],['显示或隐藏帧率','F8']
  ].map(([t,k])=>'<div>'+t+'<kbd>'+k+'</kbd></div>').join('')
 function togglePreview(){
  if(!running||paused||aside||S.phase!=='buy')return;
@@ -11235,9 +11292,77 @@ document.addEventListener('keydown',e=>{
  if(k==='KeyQ'||k==='Digit1'||k==='Digit2'||k==='Digit3'||k==='Numpad3'){resetAim(keys);keys.tap=keys.heavyTap=false;game.swap(k==='KeyQ'?0:+k.at(-1))}
 });
 document.addEventListener('keyup',e=>{keys[e.code]=false;if(e.code==='KeyB'&&keys.keyboardAim)aimKey(keys,false)});
+// Only count rendered frames, not menu callbacks or physics substeps.
+// Keep the display estimate separate from the actual render rate.
+function createFrameMeter(){
+ const output=$('frameReadout');
+ let prev=0,times=[],screenMs=0,begin=0,last=0,count=0,context='';
+ let slow=0,fast=0,level=0,cooldown=0;
+ function observe(now){
+  const ms=now-prev;prev=now;
+  if(document.hidden||ms<=0||ms>50)return;
+  times.push(ms);
+  if(times.length<60)return;
+  times.sort((a,b)=>a-b);
+  // Use a fast percentile so individual long frames cannot set the target.
+  const sample=times[8];times.length=0;
+  if(!screenMs||sample<screenMs)screenMs=sample;
+ }
+ function hide(){
+  if(!output.hidden)output.hidden=true;
+  context='';count=begin=last=slow=fast=0;
+ }
+ function resetQuality(){
+  level=slow=fast=cooldown=0;
+ }
+ function retune(ms,now){
+  if(!view||!opts.adaptive||!opts.quality||!screenMs||screenMs>11.4||now<cooldown)return;
+  slow=ms>screenMs*1.16?slow+1:0;
+  fast=ms<screenMs*1.055?fast+1:0;
+  if(slow>=3&&level<2)level++;
+  else if(fast>=12&&level>0)level--;
+  else return;
+  slow=fast=0;
+  cooldown=now+2200;
+  view.setSceneScale([1,.88,.76][level]);
+ }
+ function rendered(now,mode){
+  if(context!==mode||now-last>750||now<last){
+   hide();context=mode;last=begin=now;return
+  }
+  if(now===last)return;
+  last=now;count++;
+  if(now-begin<500)return;
+  const ms=(now-begin)/count;
+  count=0;begin=now;
+  if(opts.showFps){
+   const label=Math.round(1000/ms)+' FPS  ·  '+ms.toFixed(1)+' ms';
+   if(output.textContent!==label)output.textContent=label;
+   output.hidden=false
+  }
+  if(mode==='game')retune(ms,now)
+ }
+ function resample(){
+  times.length=0;prev=screenMs=0;hide();resetQuality();
+  if(view)view.setSceneScale(1)
+ }
+ document.addEventListener('visibilitychange',resample);
+ window.addEventListener('resize',resample);
+ return {observe,rendered,hide,resetQuality,inRange:false}
+}
+const frameMeter=createFrameMeter();
+window.addEventListener('keydown',e=>{
+ if(e.code!=='F8'||e.altKey||e.ctrlKey||e.metaKey||e.repeat)return;
+ e.preventDefault();
+ opts.showFps=opts.showFps?0:1;
+ $('showFps').value=String(opts.showFps);
+ frameMeter.hide();storePrefs()
+},true);
 function frame(now){
  requestAnimationFrame(frame);
+ frameMeter.observe(now);
  let dt=clamp((now-frameTime)*.001,.00001,.095);frameTime=now;
+ if(!frameMeter.inRange&&(!running||boot||paused||workshop.visible()||S.phase==='buy'&&!S.preview))frameMeter.hide();
  if(!running||boot||workshop.visible())return;
  if(paused&&!dirty&&S.mode!=='duel')return;
  if(S.phase==='buy'&&!S.preview&&!dirty)return;
@@ -11245,10 +11370,13 @@ function frame(now){
  if(!paused||S.mode==='duel'){
  let x=(+!!keys.ArrowRight)-(+!!keys.ArrowLeft),z=(+!!keys.ArrowDown)-(+!!keys.ArrowUp);
  if(x||z)look(x*dt*1980,z*dt*1740);
- const n=Math.max(1,Math.ceil(dt*120-1e-8))*(S.fast?4:1),step=dt*(S.fast?4:1)/n;
+ const n=simulationSteps(dt)*(S.fast?4:1),step=dt*(S.fast?4:1)/n;
  for(let i=0;i<n;i++){game.tick(step,keys);if(S.phase==='result'||S.phase==='buy'&&!S.preview)break}
  }
- view.draw(S,dt,sx,sy);hud.draw(keys);sx*=Math.exp(-dt*18);sy*=Math.exp(-dt*18);dirty=false
+ view.draw(S,dt,sx,sy);
+ if(!S.preview||dirty)hud.draw(keys);
+ if(!paused&&(S.phase==='live'||S.preview))frameMeter.rendered(now,S.preview?'preview':'game');
+ sx*=Math.exp(-dt*18);sy*=Math.exp(-dt*18);dirty=false
  }catch(e){if(!notifyError){console.error(e);notifyError=true}pause();toast('渲染暂停，请返回主菜单重新开始。')}
 }
 requestAnimationFrame(frame);
